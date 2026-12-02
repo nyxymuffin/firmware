@@ -1,0 +1,128 @@
+# MACsec group keying: Phase 0 bench tests
+
+`group.sh` brings up MACsec groups on `bat0` with `wpa_supplicant_macsec` (MKA,
+pre-shared key) and measures what the Phase 0 gate needs. It runs on each node as
+root. Nodes are A, B and C on one mesh, each with a `10.41.x.y` address on
+`br-ahwlan`.
+
+Gate: T1 to T6 must pass. T7 to T10 are measurements.
+
+## Setup (each node, root)
+
+Install the two Phase 0 packages. Stock 1.8.1 has every library they need, and
+its kernel differs from the build kernel only by `CONFIG_MACSEC=m`, so
+`--force-depends` covers the kernel package hash:
+
+```sh
+opkg install --force-depends kmod-macsec_*.ipk wpa_supplicant_macsec_*.ipk
+modprobe macsec
+```
+
+Copy `group.sh` to `/root/`. Override `MESH` or `BRIDGE` in the environment if a
+node does not use `bat0` and `br-ahwlan`.
+
+## Keys
+
+Generate each group key once, on A. Keep key files in `/tmp`, which is RAM:
+flash cannot be reliably erased, and bench keys should vanish on reboot.
+
+```sh
+sh group.sh keygen /tmp/macsec-grp1.key
+sh group.sh keygen /tmp/macsec-grp2.key
+```
+
+Copy a key to another node over SSH without it touching that node's flash or a
+command line. `rm -f` and `set -C` make sure the key lands in a new 0600 file,
+never in an existing file or through a planted symlink:
+
+```sh
+ssh root@<node-b> 'umask 077 && rm -f /tmp/macsec-grp1.key && set -C && cat > /tmp/macsec-grp1.key' < /tmp/macsec-grp1.key
+```
+
+The key file holds `cak=` (32 bytes) and `ckn=` (16 bytes) as hex, both from
+`/dev/urandom`. `group.sh` refuses a key file that is not root-owned with mode
+0600, and never prints, logs or passes key values on a command line. The
+supplicant runs with `-d` but without `-K`, so CAK, KEK, ICK and SAK show as
+`[REMOVED]` in its log. The generated config is deleted as soon as the
+supplicant has read it.
+
+## Commands
+
+| Command | Does |
+|---|---|
+| `up <group> <keyfile> [priority] [addr/prefix]` | Starts the group's supplicant (`macsec_port` = group, `mka_priority` default 255, lower wins key server). Waits up to 30 s for the MACsec device, then sets it up with `10.(41+group).x.y/16` from the node's mesh address. |
+| `addr <group> [addr/prefix]` | Re-applies the address once a peer is up, or after the device was recreated. |
+| `status <group>` | Supplicant MKA status (key server, live peers), the device name, `ip macsec show`, and the RX SC count. |
+| `down <group>` | Stops the supplicant, keeps its log at `/var/run/openmanet-macsec/grp<group>/log`. |
+| `watch <group> <peer>` | Pings the peer once a second over the group and prints each up/down change with the previous state's length, plus device changes. |
+| `leak <group> [seconds]` | Captures on `bat0`: MACsec frames for the group's SCI port must appear and no cleartext frame of the group subnet. |
+| `mtu <group> <peer>` | MTUs of the mesh hard interfaces, `bat0` and the device, then the largest DF ICMP payload over the group (`fping -M`). |
+
+Firewall: stock fw4 rejects input from interfaces outside a zone, and `macsecN`
+is in none. While any group is up, `group.sh` inserts one rule in `inet fw4
+input` accepting input on `macsec*`, tagged `openmanet-macsec-test`, and removes
+it when the last group goes down. Only nodes holding a group's CAK can send on
+those devices. A firewall reload drops the rule; `addr` puts it back.
+
+## Tests
+
+Record command output for the report. Give A the lowest priority number so it
+starts as key server: A `up 1 ... 10`, B `up 1 ... 20`, C `up 1 ... 30`.
+
+T1, three members. Run `up 1 /tmp/macsec-grp1.key <priority>` on A, B and C,
+then `addr 1` on any node that printed "no MACsec device yet". Then run
+`status 1` on each node. It passes when each node shows `rx_sc=2` and exactly
+one node reports `is_key_server=Yes`.
+
+T2, traffic is encrypted. Ping B's group address from A
+(`ping 10.42.<B host part>`) and, at the same time, run `leak 1 10` on A and B.
+It passes with `PASS`: group-port MACsec frames are seen and no cleartext frame
+of `10.42.0.0/16` is on `bat0`.
+
+T3, multicast over the group. Run the multicast probe from
+`tests/hardware/multicast` (firmware branch `review/1.9-multicast`) with
+`--bridge` set to each node's group device (the name `status 1` prints). It
+passes when both receivers get the probe.
+
+T4, key server failover. On B, run `watch 1 <C group address>`. On the key
+server A, run `down 1`. It passes when B and C elect a new key server
+(`status 1`) and the ping comes back. Record the down time `watch` prints, and
+whether the device changed; if it did, run `addr 1` and record that too.
+
+T5, split and merge. With A, B and C up and `watch 1 <A group address>` on C,
+cut C off the mesh for 30 s. Run the cut detached on C, because an SSH session
+over the mesh dies with the link and could not bring it back:
+`(ip link set <mesh hard interface> down; sleep 30; ip link set <mesh hard interface> up) </dev/null >/dev/null 2>&1 &`.
+A console or wired management link also works. It passes when, after the merge, all three
+`status 1` show the same key server and one TX SA key. Record the recovery time
+from `watch`.
+
+T6, two groups on one node. Bring group 2 up on A and C only
+(`up 2 /tmp/macsec-grp2.key`). Ping between A and C on `10.43.0.0/16`. It passes
+when B shows no group 2 device, B cannot reach `10.43.x.y`, and `leak 2 10` on
+A passes. A non-member only sees flooded frames on `bat0`, so for `leak 2` on B
+send broadcast or multicast inside group 2 (the T3 probe on group 2). Stronger
+check: on B, make a different key (`keygen /tmp/wrong.key`) and
+`up 2 /tmp/wrong.key`. B must stay at zero live peers.
+
+T7, MTU. Run `mtu 1 <peer group address>`. Record all MTUs and the largest
+payload. If it is below 1472, Phase 1 adjusts the mesh MTU.
+
+T8, throughput and CPU. Stock 1.8.1 ships `iperf` (version 2), not `iperf3`.
+Install `iperf3` from the feed, or use `iperf` on both paths and say so in the
+report. Measure over the group address and over the clear mesh address, and
+watch CPU with `top -d 1` on both ends.
+
+T9, naming. Record the device name from `status` for each group, on each node,
+across `down`/`up` and the order groups came up. The kernel assigns `macsecN`,
+so the script finds a group's device by the SCI port.
+
+T10, non-member relay. Only if a two-hop path can be forced: put C between A and
+B with C not in group 1, then repeat T2 between A and B.
+
+## Cleanup
+
+```sh
+sh group.sh down 1; sh group.sh down 2
+rm -f /tmp/macsec-grp*.key /tmp/wrong.key
+```
