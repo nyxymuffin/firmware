@@ -178,3 +178,20 @@ pair in about 8 s.
 
 `Is Key Server` in `wpa_cli status` reads `No` on every node, including the
 elected key server; compare `key_server_sci` with `actor_sci` instead.
+
+### With the openmanetd watchdog
+
+openmanetd now runs a watchdog (`internal/macsecgroup/watchdog.go`): every 5 s, a
+node restarts its own group supplicant when, for 20 s, it is key server with
+fewer keyed RX SCs than MKA live peers, or it is Secured with peers stuck as
+potential (a second failure seen here: members that never see each other after
+a merge). Restarts are at least 30 s apart. `emulate-mka.sh` runs the same rule in
+a loop for the whole test, as the daemon does.
+
+| Batch | Runs fully passing | Notes |
+|-------|--------------------|-------|
+| Rule after merge only, key server check | 11 of 12 | one miss before diagnostics existed |
+| Rule run throughout, both checks | 13 of 14 | T5 recovered in 31-69 s with 1-2 key server restarts; T2 needed one restart in 1 run (data at 15 s); one T5 miss with no restart, cause not captured |
+
+The initial group can hit the same missing-RX-SA state as a merge, so T2 now
+allows 90 s and reports how long the data path took.

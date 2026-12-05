@@ -22,6 +22,7 @@ cli() { in_ns "$1" env LD_LIBRARY_PATH="$BIN" "$BIN/wpa_cli" -p "$W/$1/grp1.ctrl
 field() { cli "$1" | awk -F= -v k="$2" '$1 == k { print $2; exit }'; }
 
 cleanup() {
+    [ -n "${WD:-}" ] && kill "$WD" 2>/dev/null
     for n in $NODES; do
         [ -f "$W/$n/pid" ] && kill "$(cat "$W/$n/pid")" 2>/dev/null
     done
@@ -122,7 +123,45 @@ count_ks() {
     return 0
 }
 
+keyed_rxscs() {
+    in_ns "$1" ip macsec show macsec-grp1 | awk '
+        /RXSC:/ { if (sc && k) n++; sc = 1; k = 0; next }
+        /TXSC:|offload:/ { if (sc && k) n++; sc = 0; k = 0; next }
+        sc && /PN / && /state on/ { k = 1 }
+        END { if (sc && k) n++; print n + 0 }'
+}
+
+# The openmanetd watchdog rule (macsecgroup.CheckStuck), run every 5 s for
+# the whole test as the daemon does. Restarts go to $W/restarts.
+declare -A stuck_since last_restart
+: >"$W/restarts"
+watchdog_pass() {
+    local n now peers keyed pot
+    now=$(date +%s)
+    for n in $NODES; do
+        peers=$(field $n live_peers)
+        pot=$(field $n potential_peers)
+        if [ "$(field $n Secured)" = Yes ] && { [ "${pot:-0}" -gt 0 ] || { [ -n "$(field $n actor_sci)" ] \
+            && [ "$(field $n key_server_sci)" = "$(field $n actor_sci)" ] \
+            && [ "${peers:-0}" -gt 0 ] && [ "$(keyed_rxscs $n)" -lt "$peers" ]; }; }; then
+            [ -n "${stuck_since[$n]:-}" ] || stuck_since[$n]=$now
+            if [ $((now - stuck_since[$n])) -ge 20 ] && [ $((now - ${last_restart[$n]:-0})) -ge 30 ]; then
+                kill "$(cat "$W/$n/pid")"; rm -f "$W/$n/pid"; sleep 1
+                start_supp $n
+                echo "$n" >>"$W/restarts"; stuck_since[$n]=; last_restart[$n]=$now
+            fi
+        else
+            stuck_since[$n]=
+        fi
+    done
+}
+
+wd_restarts() { tr '\n' ' ' <"$W/restarts"; }
+
 for n in $NODES; do start_supp $n || bad "supplicant failed to start on $n"; done
+( while :; do watchdog_pass; sleep 5; done ) >/dev/null 2>&1 &
+WD=$!
+
 
 # T1: three members, one key server, two peers each.
 t=$(wait_secured 60 2 a b c)
@@ -146,11 +185,21 @@ for n in $NODES; do
         || bad "T9 $n: macsec devices are [$devs]"
 done
 
-# T2: traffic over the MKA-distributed SAK, encrypted on the wire.
-in_ns a ping -c 2 -W 2 10.201.0.2 >/dev/null && in_ns a ping -c 2 -W 2 10.201.0.3 >/dev/null \
-    && ok "T2 a reaches b and c over group 1" || bad "T2 group ping failed"
+# T2: traffic over the MKA-distributed SAK, encrypted on the wire. The
+# first SAK can miss a member just as after a merge, so allow the
+# watchdog time to act and report how long the data path took.
+t2=-1
+for s in $(seq 0 90); do
+    if in_ns a ping -c 1 -W 1 10.201.0.2 >/dev/null 2>&1 && in_ns a ping -c 1 -W 1 10.201.0.3 >/dev/null 2>&1; then
+        t2=$s; break
+    fi
+    sleep 1
+done
+[ "$t2" -ge 0 ] && ok "T2 a reaches b and c over group 1 (${t2}s after Secured; watchdog restarts so far: $(wd_restarts))" \
+    || bad "T2 group ping failed for 90 s (watchdog restarts: $(wd_restarts))"
 ip netns exec $SW timeout 5 tcpdump -n -i sw-a -w "$W/cap.pcap" 2>/dev/null &
-sleep 1; in_ns b ping -c 3 -W 2 10.201.0.1 >/dev/null; sleep 2; wait
+TD=$!
+sleep 1; in_ns b ping -c 3 -W 2 10.201.0.1 >/dev/null; sleep 2; wait "$TD"
 m=$(tcpdump -n -r "$W/cap.pcap" 'vlan 3001 and ether proto 0x88e5' 2>/dev/null | wc -l)
 c=$(tcpdump -n -r "$W/cap.pcap" 'net 10.201.0.0/16 or (vlan and net 10.201.0.0/16)' 2>/dev/null | wc -l)
 [ "$m" -gt 0 ] && [ "$c" -eq 0 ] && ok "T2 on the wire: $m MACsec frames, 0 cleartext" || bad "T2 macsec=$m cleartext=$c"
@@ -177,38 +226,30 @@ start_supp $old
 t=$(wait_secured 60 2 a b c)
 [ "$t" -ge 0 ] && ok "T4 $old rejoined, all Secured with 2 peers after ${t}s" || bad "T4 rejoin failed"
 
-# T5: isolate c, then merge.
+# T5: isolate c, then merge, with the watchdog loop running.
 ip -n $SW link set sw-c down
 t=$(wait_secured 60 1 a b)
 [ "$t" -ge 0 ] && ok "T5 split: a and b drop c (1 live peer) after ${t}s" || bad "T5 split not detected"
+before=$(wd_restarts)
 ip -n $SW link set sw-c up
 t0=$(date +%s)
-t=$(wait_secured 90 2 a b c)
-# MKA can report Secured before the key server has handed the rejoining
-# member a fresh SAK; poll the data path rather than ping once.
-data=1
-for _ in $(seq 1 40); do in_ns c ping -c 1 -W 1 10.201.0.1 >/dev/null 2>&1 && { data=0; break; }; sleep 1; done
-if [ "$t" -ge 0 ] && [ "$data" = 0 ]; then
-    ok "T5 merge: one group again, c reaches a, after $(( $(date +%s) - t0 ))s"
+merged=1
+for _ in $(seq 1 120); do
+    if in_ns c ping -c 1 -W 1 10.201.0.1 >/dev/null 2>&1 && in_ns a ping -c 1 -W 1 10.201.0.3 >/dev/null 2>&1 \
+        && in_ns b ping -c 1 -W 1 10.201.0.3 >/dev/null 2>&1; then
+        merged=0; break
+    fi
+    sleep 1
+done
+if [ "$merged" = 0 ]; then
+    ok "T5 merge with watchdog: every pair reaches c after $(( $(date +%s) - t0 ))s (restarts before: ${before:-none}; all: $(wd_restarts))"
 else
-    bad "T5 merge failed (wait_secured=$t)"
-    for n in a b c; do echo "---- $n"; cli $n | grep -E "^(Secured|Authenticated|key_server_sci|actor_sci|participant_idx|live_peers|potential_peers|is_key_server|is_elected|active|participant)="; done
-    for p in "a 10.201.0.2" "a 10.201.0.3" "c 10.201.0.2" "b 10.201.0.3"; do set -- $p; in_ns $1 ping -c 1 -W 2 $2 >/dev/null && echo "INFO  $1 -> $2 ok" || echo "INFO  $1 -> $2 FAILS"; done
-    for n in a c; do echo "==== macsec $n"; in_ns $n ip macsec show macsec-grp1 | sed "s/key [0-9a-f]*/key <ki>/"; cli $n | grep -E "Distributed|Received"; done
-    # Workaround probe: restart the rejoined member's supplicant, then the key server's.
-    for who in c a; do
-        kill "$(cat "$W/$who/pid")"; rm -f "$W/$who/pid"; sleep 1
-        start_supp $who
-        okp=1
-        for s in $(seq 1 40); do
-            in_ns c ping -c 1 -W 1 10.201.0.1 >/dev/null 2>&1 && in_ns a ping -c 1 -W 1 10.201.0.3 >/dev/null 2>&1 && { okp=0; break; }
-            sleep 1
-        done
-        if [ "$okp" = 0 ]; then echo "INFO  restarting $who's supplicant restored a<->c after ~${s}s"; break; fi
-        echo "INFO  restarting $who's supplicant did not restore a<->c"
-    done
-    grep -iE "peer|MI|SAK|live|potential|elect" "$W/c/log" | grep -viE "cak|hexdump" | tail -25
+    bad "T5 merge failed even with the watchdog (restarts: $(wd_restarts))"
+    for p in "a 10.201.0.2" "a 10.201.0.3" "b 10.201.0.3" "c 10.201.0.1" "c 10.201.0.2" "b 10.201.0.1"; do set -- $p; in_ns $1 ping -c 1 -W 2 $2 >/dev/null && echo "INFO  $1 -> $2 ok" || echo "INFO  $1 -> $2 FAILS"; done
+    for n in a b c; do echo "==== $n keyed=$(keyed_rxscs $n)"; cli $n | grep -E "^(Secured|actor_sci|key_server_sci|live_peers|potential_peers)="; in_ns $n ip macsec show macsec-grp1 | grep -E "TXSC|RXSC|PN" | sed "s/key [0-9a-f]*/key <ki>/"; done
 fi
+t=$(wait_secured 30 2 a b c)
+[ "$t" -ge 0 ] && ok "T5 all Secured with 2 peers after the merge" || bad "T5 not all Secured after the merge"
 count_ks a b c; nks=$NKS
 [ "$nks" = 1 ] && ok "T5 one key server after merge ($KS)" || bad "T5 key servers after merge=$nks"
 
