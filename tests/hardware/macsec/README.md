@@ -191,7 +191,7 @@ a loop for the whole test, as the daemon does.
 | Batch | Runs fully passing | Notes |
 |-------|--------------------|-------|
 | Rule after merge only, key server check | 11 of 12 | one miss before diagnostics existed |
-| Rule run throughout, both checks | 23 of 24 | T5 recovered in 4-91 s (most 31-43 s, usually one key server restart; the slowest also restarted members stuck with potential peers); T2 needed one restart in 1 run (data at 15 s); one T5 miss with no restart, cause not captured, not seen again in the following 18 runs |
+| Rule run throughout, both checks | 35 of 36 | T5 recovered in 4-91 s (most 31-43 s, usually one key server restart; the slowest also restarted members stuck with potential peers); T2 needed one restart in 1 run (data at 15 s); one T5 miss with no restart, cause not captured, not seen again in the following 30 runs |
 
 The initial group can hit the same missing-RX-SA state as a merge, so T2 now
 allows 90 s and reports how long the data path took.
