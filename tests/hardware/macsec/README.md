@@ -1,6 +1,6 @@
 # MACsec group keying: Phase 0 bench tests
 
-`group.sh` brings up MACsec groups on `bat0` with `wpa_supplicant_macsec` (MKA,
+`group.sh` brings up MACsec groups, each on its own VLAN of `bat0` (`bat0.300N`), with `wpa_supplicant_macsec` (MKA,
 pre-shared key) and measures what the Phase 0 gate needs. It runs on each node as
 root. Nodes are A, B and C on one mesh, each with a `10.41.x.y` address on
 `br-ahwlan`.
@@ -55,7 +55,7 @@ supplicant has read it.
 | `status <group>` | Supplicant MKA status (key server, live peers), the device name, `ip macsec show`, and the RX SC count. |
 | `down <group>` | Stops the supplicant, keeps its log at `/var/run/openmanet-macsec/grp<group>/log`. |
 | `watch <group> <peer>` | Pings the peer once a second over the group and prints each up/down change with the previous state's length, plus device changes. |
-| `leak <group> [seconds]` | Captures on `bat0`: MACsec frames for the group's SCI port must appear and no cleartext frame of the group subnet. |
+| `leak <group> [seconds]` | Captures on the group VLAN (`bat0.300N`, created if missing): MACsec frames for the group's SCI port must appear and no cleartext frame of the group subnet. |
 | `mtu <group> <peer>` | MTUs of the mesh hard interfaces, `bat0` and the device, then the largest DF ICMP payload over the group (`fping -M`). |
 
 Firewall: stock fw4 rejects input from interfaces outside a zone, and `macsecN`
@@ -77,7 +77,7 @@ one node reports `is_key_server=Yes`.
 T2, traffic is encrypted. Ping B's group address from A
 (`ping 10.42.<B host part>`) and, at the same time, run `leak 1 10` on A and B.
 It passes with `PASS`: group-port MACsec frames are seen and no cleartext frame
-of `10.42.0.0/16` is on `bat0`.
+of `10.42.0.0/16` is on `bat0.3001`.
 
 T3, multicast over the group. Run the multicast probe from
 `tests/hardware/multicast` (firmware branch `review/1.9-multicast`) with
@@ -100,7 +100,7 @@ from `watch`.
 T6, two groups on one node. Bring group 2 up on A and C only
 (`up 2 /tmp/macsec-grp2.key`). Ping between A and C on `10.43.0.0/16`. It passes
 when B shows no group 2 device, B cannot reach `10.43.x.y`, and `leak 2 10` on
-A passes. A non-member only sees flooded frames on `bat0`, so for `leak 2` on B
+A passes. A non-member only sees flooded frames on its `bat0.3002`, so for `leak 2` on B
 send broadcast or multicast inside group 2 (the T3 probe on group 2). Stronger
 check: on B, make a different key (`keygen /tmp/wrong.key`) and
 `up 2 /tmp/wrong.key`. B must stay at zero live peers.
@@ -126,3 +126,11 @@ B with C not in group 1, then repeat T2 between A and B.
 sh group.sh down 1; sh group.sh down 2
 rm -f /tmp/macsec-grp*.key /tmp/wrong.key
 ```
+
+## Why a VLAN
+
+MACsec cannot sit on `bat0` itself. `bat0` is a port of `br-ahwlan`, the bridge
+owns `bat0`'s receive handler, and `macsec_newlink` refuses a parent whose handler
+is not MACsec's (`-EBUSY`, `drivers/net/macsec.c` in kernel 6.6). An 802.1Q device
+takes no receive handler, and the kernel hands tagged frames to it before the
+bridge sees them, so each group runs on VLAN 3000+N of `bat0`.

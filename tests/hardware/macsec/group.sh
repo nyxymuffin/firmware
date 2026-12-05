@@ -1,7 +1,11 @@
 #!/bin/sh
 # MACsec group bring-up for the Phase 0 bench tests (T1-T10).
-# Runs on each node as root (busybox ash). One wpa_supplicant_macsec per group
-# on bat0, keyed by MKA in pre-shared-key mode; macsec_port is the group number.
+# Runs on each node as root (busybox ash). One wpa_supplicant_macsec per group,
+# keyed by MKA in pre-shared-key mode; macsec_port is the group number.
+#
+# Each group runs on its own 802.1Q VLAN of bat0 (bat0.300N), not on bat0:
+# bat0 is a port of br-ahwlan, the bridge owns its rx_handler, and the kernel
+# refuses a MACsec link on such a parent (-EBUSY, drivers/net/macsec.c).
 #
 # Keys come only from the kernel RNG (keygen) or a copied key file. A key file
 # must be a root-owned regular file with mode 0600; key values are never
@@ -193,7 +197,8 @@ cmd_up() {
     # -d without -K: wpa_hexdump_key hides CAK, KEK, ICK and SAK in the log.
     # The config is parsed before -B forks, so the file can go right after.
     status=0
-    "$SUPPLICANT" -B -t -d -D macsec_linux -i "$MESH" -c "$dir/wpa.conf" \
+    vlan_up "$group"
+    "$SUPPLICANT" -B -t -d -D macsec_linux -i "$(group_if "$group")" -c "$dir/wpa.conf" \
         -P "$dir/pid" -f "$dir/log" || status=$?
     rm -f "$dir/wpa.conf"
     trap - EXIT HUP INT TERM
@@ -234,6 +239,10 @@ cmd_down() {
         printf 'note: %s still present after stop; deleting it\n' "$dev"
         ip link del "$dev" || die "could not delete $dev"
     fi
+    vlan=$(group_if "$1")
+    if ip link show "$vlan" >/dev/null 2>&1; then
+        ip link del "$vlan" || die "could not delete $vlan"
+    fi
     printf 'group %s: down (log kept at %s/log)\n' "$1" "$dir"
     any_group_up || fw_close
 }
@@ -249,10 +258,26 @@ any_group_up() {
 
 # --- MACsec device and addressing -------------------------------------------
 
-# Prints the MACsec device on $MESH whose SCI port is the group number. The
-# kernel names the device (macsecN), so the name alone does not say the group.
+# Group N's VLAN of $MESH: 802.1Q id 3000+N (bat0.3001 for group 1).
+group_if() {
+    printf '%s.%s\n' "$MESH" $((3000 + $1))
+}
+
+# Creates and raises group N's VLAN if it is not there yet.
+vlan_up() {
+    vlan=$(group_if "$1")
+    if ! ip link show "$vlan" >/dev/null 2>&1; then
+        ip link add link "$MESH" name "$vlan" type vlan id $((3000 + $1)) ||
+            die "could not create $vlan"
+    fi
+    ip link set "$vlan" up || die "could not raise $vlan"
+}
+
+# Prints the MACsec device on group N's VLAN whose SCI port is the group
+# number. The kernel names the device (macsecN), so the name alone does not
+# say the group.
 macsec_dev() {
-    ip -d -o link show type macsec 2>/dev/null | awk -v port="$(printf '%04x' "$1")" -v mesh="$MESH" '
+    ip -d -o link show type macsec 2>/dev/null | awk -v port="$(printf '%04x' "$1")" -v mesh="$(group_if "$1")" '
         index($2, "@" mesh ":") {
             for (i = 3; i < NF; i++) {
                 if ($i != "sci") continue
@@ -332,7 +357,7 @@ cmd_status() {
     pid=$(supplicant_pid "$1")
     [ -n "$pid" ] || die "group $1 is not up"
     printf '== group %s supplicant pid %s\n' "$1" "$pid"
-    "$CLI" -p "$dir/ctrl" -i "$MESH" status
+    "$CLI" -p "$dir/ctrl" -i "$(group_if "$1")" status
     dev=$(macsec_dev "$1")
     if [ -z "$dev" ]; then
         printf '== no MACsec device for group %s\n' "$1"
@@ -369,9 +394,10 @@ cmd_watch() {
     done
 }
 
-# Count frames captured on $MESH by a tcpdump filter over a fixed time.
+# Count frames captured on $capif (the group's VLAN, where frames arrive
+# untagged so the SecTAG offsets below hold) by a tcpdump filter.
 start_capture() { # name filter
-    LC_ALL=C tcpdump -n -i "$MESH" -w /dev/null "$2" 2>"$tmp/$1" &
+    LC_ALL=C tcpdump -n -i "$capif" -w /dev/null "$2" 2>"$tmp/$1" &
     eval "pid_$1=\$!"
 }
 
@@ -396,6 +422,10 @@ cmd_leak() {
     seconds=${2:-10}
     check_number "$seconds" 1 120 seconds
     net="10.$((41 + $1)).0.0/16"
+    capif=$(group_if "$1")
+    # A non-member (T6 node B) has no group VLAN yet; tagged frames reach
+    # the VLAN device only once it exists. It carries no MACsec link.
+    vlan_up "$1"
     tmp=$(mktemp -d)
     pid_macsec= pid_port= pid_clear=
     trap 'kill $pid_macsec $pid_port $pid_clear 2>/dev/null; rm -rf "$tmp"' EXIT
@@ -415,7 +445,7 @@ cmd_leak() {
     m=$(captured macsec) p=$(captured port) c=$(captured clear)
     rm -rf "$tmp"
     printf 'group %s on %s over %ss: macsec_frames=%s group_port_frames=%s cleartext_%s=%s\n' \
-        "$1" "$MESH" "$seconds" "${m:-?}" "${p:-?}" "$net" "${c:-?}"
+        "$1" "$capif" "$seconds" "${m:-?}" "${p:-?}" "$net" "${c:-?}"
     if [ "${p:-0}" -gt 0 ] && [ "${c:-1}" -eq 0 ]; then echo PASS; else echo FAIL; return 1; fi
 }
 
