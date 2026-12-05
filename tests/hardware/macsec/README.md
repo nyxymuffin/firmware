@@ -134,3 +134,16 @@ owns `bat0`'s receive handler, and `macsec_newlink` refuses a parent whose handl
 is not MACsec's (`-EBUSY`, `drivers/net/macsec.c` in kernel 6.6). An 802.1Q device
 takes no receive handler, and the kernel hands tagged frames to it before the
 bridge sees them, so each group runs on VLAN 3000+N of `bat0`.
+
+## Data path emulation (no radios)
+
+`emulate-datapath.sh` checks the kernel side of the design on any Linux host with
+the `macsec`, `8021q` and `bridge` modules, as root. It builds three node
+namespaces where `bat0` is a port of `br-ahwlan`, as on a radio, and uses static
+SAKs from `/dev/urandom` instead of MKA. It covers the `-EBUSY` refusal on a
+bridged `bat0`, the VLAN data path, T2, T3, T6 (including a wrong-key intruder) and
+the T7 MTU, and removes everything it creates. It does not test MKA (T1 election,
+T4 failover, T5 split and merge); those need `wpa_supplicant_macsec` and the bench.
+
+First run, 2026-12-05, Debian 13 kernel 6.12.118: 13 of 13 checks passed; the group
+MTU is 1468 on a 1500-byte `bat0`.
