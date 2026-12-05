@@ -147,3 +147,34 @@ T4 failover, T5 split and merge); those need `wpa_supplicant_macsec` and the ben
 
 First run, 2026-12-05, Debian 13 kernel 6.12.118: 13 of 13 checks passed; the group
 MTU is 1468 on a 1500-byte `bat0`.
+
+## MKA emulation (no radios)
+
+`emulate-mka.sh <bindir>` runs three `wpa_supplicant_macsec` instances in network
+namespaces, laid out as openmanetd builds a group on a radio: `bat0` in
+`br-ahwlan`, VLAN `bat0.3001`, a pre-created `macsec-grp1` in `br-grp1`, and a
+supplicant config in openmanetd's `RenderConfig` format. `<bindir>` holds
+`wpa_supplicant`, `wpa_cli` and any libraries the host lacks (`LD_LIBRARY_PATH`).
+A host binary can be built from the package's extracted source in the firmware
+`build_dir` with `files/wpa_supplicant-macsec.config` and
+`CFLAGS=-I/usr/include/libnl3`. The emulated switch sets `group_fwd_mask 8` so it
+forwards MKA's link-local `01:80:c2:00:00:03` frames as batman-adv would.
+
+Runs on 2026-12-05, Debian 13 kernel 6.12.118, hostap 2024.09.15 (`5ace39b0`),
+3 runs, same result each time:
+
+| Test | Result |
+|------|--------|
+| T1 | PASS: all three Secured with 2 live peers in 3-4 s, one key server |
+| T2 | PASS: data over the MKA SAK, 106-132 MACsec frames, 0 cleartext |
+| T4 | PASS: key server killed, the other two re-elect, traffic back in 12-15 s; the killed node rejoins in 3-4 s |
+| T5 split | PASS: the other two drop the isolated node in 8 s |
+| T5 merge | **FAIL**: MKA reports one Secured group with 2 live peers everywhere, but the key server never installs an RX SA for the rejoined member's SC, so traffic between the key server and that member stays down (other pairs work) |
+| T9 | PASS: hostap adopts the pre-created `macsec-grpN`; no extra `macsecN` appears |
+
+Workaround probe after a failed merge: restarting the rejoined member's
+supplicant does not help; restarting the key server's supplicant restores the
+pair in about 8 s.
+
+`Is Key Server` in `wpa_cli status` reads `No` on every node, including the
+elected key server; compare `key_server_sci` with `actor_sci` instead.
