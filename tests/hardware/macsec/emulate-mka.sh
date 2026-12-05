@@ -159,8 +159,10 @@ watchdog_pass() {
 wd_restarts() { tr '\n' ' ' <"$W/restarts"; }
 
 for n in $NODES; do start_supp $n || bad "supplicant failed to start on $n"; done
-( while :; do watchdog_pass; sleep 5; done ) >/dev/null 2>&1 &
-WD=$!
+if [ "${WATCHDOG:-1}" = 1 ]; then
+    ( while :; do watchdog_pass; sleep 5; done ) >/dev/null 2>&1 &
+    WD=$!
+fi
 
 
 # T1: three members, one key server, two peers each.

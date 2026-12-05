@@ -195,3 +195,19 @@ a loop for the whole test, as the daemon does.
 
 The initial group can hit the same missing-RX-SA state as a merge, so T2 now
 allows 90 s and reports how long the data path took.
+
+### With the hostap patch
+
+The root cause is in hostap: `ieee802_1x_kay_install_sak()` creates receive SAs
+only on the receive SCs that exist when it runs, so a peer that becomes live
+later gets no receive SA on the key server. `wpa_supplicant_macsec` now carries
+`patches/100-kay-add-rx-sa-to-late-receive-sc.patch` (packages branch
+`feat/macsec-supplicant`), which adds the latest SAK's receive SA when a live
+peer's receive SC is created. `WATCHDOG=0` turns the emulated watchdog off.
+
+| Batch (patched hostap) | Runs fully passing | Notes |
+|------------------------|--------------------|-------|
+| Watchdog off | 8 of 8 | T2 data at 0 s after Secured in every run; T5 merges recover in 10-13 s with no restart |
+| Watchdog on | 8 of 8 | the watchdog never fired; T5 merges in 10-12 s |
+
+The watchdog stays in openmanetd as a safety net.
