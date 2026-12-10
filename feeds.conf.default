@@ -1,4 +1,4 @@
-src-git openmanet https://github.com/nyxymuffin/packages.git^99fe3dfaa86d577f4172fc36cb2aa9548419ffaf
+src-git openmanet https://github.com/nyxymuffin/packages.git^6e080298eb377a1566b500f16918bcc577094cde
 src-git morse https://github.com/MorseMicro/morse-feed.git^fc332b01aa2df952e057efe73763de3ff71cb3b0
 src-git gateworks https://github.com/Gateworks/gw-openwrt-packages.git^d1d23cd0059fbee84e8d5087b47d93213d8be587
 src-git packages https://github.com/openwrt/packages.git^953b6d47b4e9f0ad3c39547c6d3f9a828f10e206
